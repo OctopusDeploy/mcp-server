@@ -81,7 +81,7 @@ describe("updateFeatureToggleHandler", () => {
   });
 
   it("merges patches into the current toggle: targeted env field changes, unmentioned env fields preserved, unmentioned envs untouched, toggle-level fields applied", async () => {
-    get.mockResolvedValueOnce(baseToggle);
+    get.mockResolvedValue(baseToggle);
     doUpdate.mockResolvedValueOnce(undefined);
 
     await updateFeatureToggleHandler(makeServer(), {
@@ -194,5 +194,56 @@ describe("updateFeatureToggleHandler", () => {
     const body = JSON.parse(response.content[0].text);
     expect(body.success).toBe(false);
     expect(body.cancelled).toBe(true);
+  });
+
+  it("keeps a change someone else made while the prompt was open", async () => {
+    // Env-7 is switched off elsewhere while the user reads a prompt that is
+    // only about the description.
+    const latest = structuredClone(baseToggle);
+    latest.Environments[0].IsEnabled = false;
+    get.mockResolvedValueOnce(baseToggle).mockResolvedValueOnce(latest);
+    doUpdate.mockResolvedValueOnce(undefined);
+
+    await updateFeatureToggleHandler(makeServer(), {
+      spaceName: "Default",
+      projectId: "Projects-123",
+      slug: "checkout-redesign",
+      description: "New description",
+    });
+
+    expect(doUpdate).toHaveBeenCalledTimes(1);
+    const [, body] = doUpdate.mock.calls[0];
+    expect(body.Description).toBe("New description");
+    expect(body.Environments[0].IsEnabled).toBe(false);
+  });
+
+  it("does not issue the PUT when a patched value changed while the prompt was open", async () => {
+    // IsEnabled already matched, so the prompt did not show it.
+    const latest = structuredClone(baseToggle);
+    latest.Environments[0].IsEnabled = false;
+    latest.Environments[0].RolloutPercentage = 5;
+    get.mockResolvedValueOnce(baseToggle).mockResolvedValueOnce(latest);
+
+    const response = await updateFeatureToggleHandler(makeServer(), {
+      spaceName: "Default",
+      projectId: "Projects-123",
+      slug: "checkout-redesign",
+      environments: [
+        {
+          deploymentEnvironmentId: "Environments-7",
+          isEnabled: true,
+          rolloutPercentage: 75,
+        },
+      ],
+    });
+
+    expect(doUpdate).not.toHaveBeenCalled();
+    assertToolResponse(response);
+    const body = JSON.parse(response.content[0].text);
+    expect(body.reason).toBe("changed_since_confirmation");
+    expect(body.changedFields).toEqual([
+      "Environments[Environments-7].IsEnabled",
+      "Environments[Environments-7].RolloutPercentage",
+    ]);
   });
 });
