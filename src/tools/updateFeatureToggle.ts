@@ -191,6 +191,71 @@ function buildDiffTarget(
   return target;
 }
 
+/** Applies the caller's patches to a toggle, leaving everything else as it is. */
+function applyPatches(
+  toggle: FeatureToggleResource,
+  params: UpdateFeatureToggleParams,
+): FeatureToggleResource {
+  return {
+    ...toggle,
+    DefaultIsEnabled: params.defaultIsEnabled ?? toggle.DefaultIsEnabled,
+    Description: params.description ?? toggle.Description,
+    Environments: toggle.Environments.map((env) => {
+      const patch = params.environments?.find(
+        (p) => p.deploymentEnvironmentId === env.DeploymentEnvironmentId,
+      );
+      return patch ? applyEnvironmentPatch(env, patch).merged : env;
+    }),
+  };
+}
+
+/**
+ * Names the fields the caller patches whose value is no longer what it was when
+ * the prompt was built. Includes patched fields that already matched: the
+ * prompt leaves those out, so writing them later would be an unseen change.
+ */
+function findChangesSinceConfirmation(
+  shown: FeatureToggleResource,
+  latest: FeatureToggleResource,
+  params: UpdateFeatureToggleParams,
+): string[] {
+  const changed: string[] = [];
+  if (
+    params.defaultIsEnabled !== undefined &&
+    latest.DefaultIsEnabled !== shown.DefaultIsEnabled
+  ) {
+    changed.push("DefaultIsEnabled");
+  }
+  if (
+    params.description !== undefined &&
+    (latest.Description ?? null) !== (shown.Description ?? null)
+  ) {
+    changed.push("Description");
+  }
+  for (const patch of params.environments ?? []) {
+    const id = patch.deploymentEnvironmentId;
+    const find = (toggle: FeatureToggleResource) =>
+      toggle.Environments.find((e) => e.DeploymentEnvironmentId === id);
+    const before = find(shown);
+    const after = find(latest);
+    if (!before || !after) {
+      changed.push(`Environments[${id}]`);
+      continue;
+    }
+    const patchedFields = [
+      patch.isEnabled !== undefined && "IsEnabled",
+      patch.rolloutPercentage !== undefined && "RolloutPercentage",
+      patch.clientRolloutPercentage !== undefined && "ClientRolloutPercentage",
+    ] as const;
+    for (const field of patchedFields) {
+      if (field && after[field] !== before[field]) {
+        changed.push(`Environments[${id}].${field}`);
+      }
+    }
+  }
+  return changed;
+}
+
 export async function updateFeatureToggleHandler(
   server: McpServer,
   params: UpdateFeatureToggleParams,
@@ -231,21 +296,24 @@ export async function updateFeatureToggleHandler(
     handleOctopusApiError(error, { spaceName });
   }
 
-  let current: FeatureToggleResource;
-  try {
-    current = await client.get<FeatureToggleResource>(
-      "~/api/{spaceId}/projects/{projectId}/featuretoggles/{slug}",
-      { spaceId, projectId, slug },
-    );
-  } catch (error) {
-    handleOctopusApiError(error, {
-      entityType: "feature toggle",
-      entityId: slug,
-      spaceName,
-      helpText:
-        "Use find_feature_toggles to list valid slugs. If 404 persists across all toggles in the project, the customer feature toggles capability may be disabled on the Octopus instance.",
-    });
-  }
+  const fetchToggle = async (): Promise<FeatureToggleResource> => {
+    try {
+      return await client.get<FeatureToggleResource>(
+        "~/api/{spaceId}/projects/{projectId}/featuretoggles/{slug}",
+        { spaceId, projectId, slug },
+      );
+    } catch (error) {
+      handleOctopusApiError(error, {
+        entityType: "feature toggle",
+        entityId: slug,
+        spaceName,
+        helpText:
+          "Use find_feature_toggles to list valid slugs. If 404 persists across all toggles in the project, the customer feature toggles capability may be disabled on the Octopus instance.",
+      });
+    }
+  };
+
+  const current = await fetchToggle();
 
   // Match patch entries to existing environment configurations. Unknown
   // environments are rejected — the contract is "slight adjustment", not
@@ -315,22 +383,6 @@ export async function updateFeatureToggleHandler(
     };
   }
 
-  const merged: FeatureToggleResource = {
-    ...current,
-    DefaultIsEnabled:
-      params.defaultIsEnabled !== undefined
-        ? params.defaultIsEnabled
-        : current.DefaultIsEnabled,
-    Description:
-      params.description !== undefined ? params.description : current.Description,
-    Environments: current.Environments.map((env) => {
-      const patch = envPatches.find(
-        (p) => p.current.DeploymentEnvironmentId === env.DeploymentEnvironmentId,
-      );
-      return patch ? patch.merged : env;
-    }),
-  };
-
   const confirmation = await requireConfirmation(server, {
     message: `Update feature toggle "${current.Name}" (${current.Slug}) in space ${spaceName}?`,
     fallbackConfirm: confirm,
@@ -344,6 +396,39 @@ export async function updateFeatureToggleHandler(
       action: "feature toggle update",
     });
   }
+
+  // The prompt can stay open for a while and the PUT replaces the whole
+  // toggle, so apply the patch to the toggle as it is now. If a patched value has
+  // changed, what the user approved no longer describes this update.
+  const latest = await fetchToggle();
+  const changedSinceConfirmation = findChangesSinceConfirmation(
+    current,
+    latest,
+    params,
+  );
+  if (changedSinceConfirmation.length > 0) {
+    return {
+      content: [
+        {
+          type: "text" as const,
+          text: JSON.stringify(
+            {
+              success: false,
+              reason: "changed_since_confirmation",
+              message:
+                `Feature toggle '${current.Slug}' changed while the update was waiting for confirmation, so nothing was updated. ` +
+                "Read the toggle again and ask the user to confirm against its current values.",
+              changedFields: changedSinceConfirmation,
+            },
+            null,
+            2,
+          ),
+        },
+      ],
+      isError: true,
+    };
+  }
+  const merged = applyPatches(latest, params);
 
   try {
     await client.doUpdate<FeatureToggleResource>(
